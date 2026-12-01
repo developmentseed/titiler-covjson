@@ -95,13 +95,13 @@ server = ["uvicorn>=0.50.2"]
 # here, not with `--exclude-newer-package`, and remove that line once the
 # release is 7 days old.
 exclude-newer = "7 days"
-# uv 0.13 is the first release that writes uv.lock with `revision = 5`. An older
+# uv 0.12.22 is the first release that writes uv.lock with `revision = 5`. An older
 # uv still reads that file, but whenever it re-locks it writes `revision = 3` or
 # lower, so the value would flip with whichever uv locked last. Raise this floor
 # when a uv release raises the revision again. CI installs the newest uv its
 # pinned setup-uv release knows, and the Docker builder and the `uv-lock`
 # pre-commit hook each pin a uv release, so all three must satisfy this floor.
-required-version = ">=0.13"
+required-version = ">=0.12.22"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/titiler_covjson"]
