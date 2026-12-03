@@ -86,23 +86,37 @@ jobs:
         with:
           name: uv-lock
           path: ${{ runner.temp }}/uv-lock
+      
       # Each run rebuilds the lock from main and force-pushes it to the same
       # branch, so an open refresh pull request is updated in place instead of
-      # being joined by a second one.
-      - name: Open or update the pull request if the lock changed
+      # being joined by a second one. When main's uv.lock already matches a
+      # fresh refresh, an open refresh pull request has nothing left to change,
+      # so it is closed and its branch deleted. `--head` matches a branch of
+      # that name in any repository, so `--app github-actions` keeps a fork's
+      # pull request from counting as this workflow's.
+      - name: Open, update, or close the refresh pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp "$RUNNER_TEMP/uv-lock/uv.lock" uv.lock
-          git diff --quiet -- uv.lock && exit 0
+          pr=$(gh pr list --head refresh-lock --app github-actions --state open \
+            --json number --jq '.[0].number // empty')
           gh auth setup-git
+          if git diff --quiet -- uv.lock; then
+            if [ -n "$pr" ]; then
+              gh pr close "$pr" --comment "main's uv.lock already matches a fresh refresh."
+              # The branch can already be gone, e.g., deleted by hand.
+              git ls-remote --exit-code --heads origin refresh-lock >/dev/null &&
+                git push origin --delete refresh-lock
+            fi
+            exit 0
+          fi
           git switch -c refresh-lock
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "build(deps): refresh uv.lock" -- uv.lock
           git push --force origin refresh-lock
-          open=$(gh pr list --head refresh-lock --state open --json number --jq length)
-          [ "$open" -eq 0 ] || exit 0
+          [ -z "$pr" ] || exit 0
           gh pr create --head refresh-lock --title "build(deps): refresh uv.lock" \
             --label dependencies --label chore \
             --body "Monthly uv lock --upgrade. CI waits until someone with write access approves this pull request's workflow runs. If uv.lock conflicts with main, run the Refresh uv.lock workflow again (gh workflow run refresh-lock.yml) to rebuild this pull request from main."
