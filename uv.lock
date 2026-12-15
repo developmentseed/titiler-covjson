@@ -2519,7 +2519,7 @@ wheels = [
 
 [[package]]
 name = "titiler-core"
-version = "2.4.1"
+version = "2.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastapi" },
@@ -2535,9 +2535,9 @@ dependencies = [
     { name = "simplejson" },
     { name = "starlette" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/71/00fa7709356bd7423a6b37c80809d7e957cd2462b471ee29723b744244d2/titiler_core-2.4.1.tar.gz", hash = "sha256:bfc688f82bd3c93ca5a37fad32cbadcb337a7346d53b356db23bdc4f843ac786", size = 70416, upload-time = "2026-11-16T09:12:28.309Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/d9/b7b4b35c1bc83e8f86a019481bd28ba3969013ab38c842aabda6f421173a/titiler_core-2.5.0.tar.gz", hash = "sha256:b90a038e5ea3a14b2966dc465bb7ef11dd49d24b35627b826ff8e1337a30647b", size = 71704, upload-time = "2026-12-02T09:35:32.062Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/ab/2c02363eb2b762ffd884c879f46c47705fe2d49606028fd0b651d2e51dfb/titiler_core-2.4.1-py3-none-any.whl", hash = "sha256:55734790e80844f2806c3f8e102e20c2311e548335e5341dde0373a7ab73db17", size = 88839, upload-time = "2026-11-16T09:12:21.956Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/13/8002ea2c80e5694b87f9441adfa31a8ad2a13990f7a0dd69533e569a99c2/titiler_core-2.5.0-py3-none-any.whl", hash = "sha256:dd5ad9e49cf09325470da9dfe7ed05dbf9dc77e68d0eba065c9020b5950df13e", size = 90216, upload-time = "2026-12-02T09:35:26.393Z" },
 ]
 
 [[package]]
