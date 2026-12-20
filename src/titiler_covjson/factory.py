@@ -1,20 +1,13 @@
 """CoverageJSON factory: a titiler.core BaseFactory subclass owning the routes.
 
-Serves a single dataset as CoverageJSON over three routes: a 2-D Grid coverage
-for a bounding box (``GET {prefix}/bbox/{minx},{miny},{maxx},{maxy}``), a Point
-or MultiPoint coverage for one or more positions
-(``GET {prefix}/position?coords=POINT(x y)`` or ``coords=MULTIPOINT((x y), ...)``),
-and a Polygon coverage reducing an area to one value per band
-(``GET {prefix}/area?coords=POLYGON((...))``), reusing titiler's
-dependency-injectors for the dataset path, band selection, dataset options, and
-(for the bounding box) output sizing. It reads with rio-tiler and funnels the
-result through the model layer to a CoverageJSON response.
+``CovJSONFactory`` reads a dataset with rio-tiler and funnels the result through
+the model layer to a CoverageJSON response.
 
 Mount it with ``app.include_router(CovJSONFactory().router)``. The host
 application must also install titiler's exception handlers
 (``add_exception_handlers(app, DEFAULT_STATUS_CODES)``) so that rio-tiler,
 rasterio, and ``BadRequestError`` failures render as JSON responses with the
-right status codes.
+right status codes (400 for ``BadRequestError``).
 """
 
 # NOTE: deliberately NO ``from __future__ import annotations``. The route is a
@@ -157,16 +150,11 @@ class CovJSONFactory(BaseFactory):
 
         Two floors are enforced.
 
-        ``max_cells`` must be at least ``default_max_size ** 2``, because the
-        two settings would otherwise contradict each other. When a request names
-        no size, the factory supplies the cap on the output's longest side
-        itself, and on a large enough source a ``default_max_size`` cap yields a
-        ``default_max_size`` square: ``default_max_size ** 2`` cells. A
-        ``max_cells`` below that is a ceiling that the factory's own stated
-        default could never fit within, so ``default_max_size`` would be dead
-        configuration, silently lowered on every unsized request. Refusing to
-        build states that contradiction once, at startup, rather than leaving a
-        setting that never takes effect.
+        ``max_cells`` must be at least ``default_max_size ** 2``. A request
+        without a size is capped at ``default_max_size`` on its longest side, so
+        a square read larger than that comes out at ``default_max_size ** 2``
+        cells. A lower ``max_cells`` would silently coarsen that read below
+        ``default_max_size``.
 
         The floor is expressed for a single band because a dataset's band count
         arrives with a request rather than with the configuration. It does not
@@ -601,16 +589,6 @@ def _read_point(
 ) -> tuple[PointData, Info]:
     """Sample ``position`` from ``src_path``, returning the point and dataset info.
 
-    Opens ``src_path``, samples the single position (interpreting it in
-    ``read_crs``), and returns the point alongside the reader's dataset ``info``.
-    No sizing apparatus applies to a point sample, so unlike the bounding-box
-    read this drops ``max_size`` / cell-count handling entirely. An invalid band
-    selection (a malformed expression, or a band the dataset does not have) is
-    rejected with ``BadRequestError`` by the guard this calls. A position outside
-    the dataset bounds is caught and re-raised as
-    ``BadRequestError`` (rio-tiler's ``PointOutsideBounds`` is not in titiler's
-    default status map, so it would otherwise surface as an opaque 500).
-
     Args:
         reader: The rio-tiler reader type used to open ``src_path``.
         src_path: The dataset path or URL.
@@ -625,9 +603,9 @@ def _read_point(
         tuple[PointData, Info]: The sampled point and the reader's dataset info.
 
     Raises:
-        BadRequestError: If the band selection is invalid, or the position
-            falls outside the dataset bounds. The host application's titiler
-            exception handlers render this as a 400 response.
+        BadRequestError: If the band selection is invalid (a malformed
+            expression, or a band the dataset does not have), or the position
+            falls outside the dataset bounds.
     """
     with reader(src_path) as src_dst:
         info = src_dst.info()
@@ -641,6 +619,8 @@ def _read_point(
                 **band_kwargs,
                 **dataset_kwargs,
             )
+        # titiler's default status map does not include PointOutsideBounds, so
+        # left alone it would render as a 500.
         except PointOutsideBounds as exc:
             msg = (
                 f"Position is outside the dataset bounds: ({position.x}, {position.y})."
@@ -661,20 +641,11 @@ def _read_multipoint(
 ) -> tuple[list[PointData | None], Info]:
     """Sample each position of ``geometry`` from ``src_path``, once per position.
 
-    Opens ``src_path`` once and samples every position (interpreting each in
-    ``read_crs``), returning one entry per position alongside the reader's dataset
-    ``info``. A position outside the dataset bounds is reported as ``None`` rather
-    than raised, so an out-of-bounds position becomes a ``null`` value in the
-    coverage and the request still succeeds even when every position is outside.
-    An invalid band selection (a malformed expression, or a band the dataset
-    does not have) is rejected with ``BadRequestError`` by the guard this calls,
-    before any position is read, so a bad selection does not read N times before
-    failing. The host application's titiler exception handlers render that as a
-    400 response.
-
-    Only ``PointOutsideBounds`` is turned into ``None``: a genuine reader error
-    (e.g. a read that a ``WarpedVRT`` refuses) still propagates, since silencing
-    every failure would hide real faults.
+    A position outside the dataset bounds yields ``None`` rather than an error,
+    so it becomes a ``null`` value in the coverage, and the request succeeds even
+    when every position is outside. Any other reader error propagates. An invalid
+    band selection (a malformed expression, or a band the dataset does not have)
+    raises ``BadRequestError`` before any position is read.
 
     Args:
         reader: The rio-tiler reader type used to open ``src_path``.
@@ -707,8 +678,6 @@ def _read_multipoint(
                         **dataset_kwargs,
                     )
                 )
-            # Only an out-of-bounds position becomes a null value; any other reader
-            # error still propagates.
             except PointOutsideBounds:
                 samples.append(None)
 
@@ -862,24 +831,18 @@ def _validate_bbox(minx: float, miny: float, maxx: float, maxy: float) -> None:
 def _reject_degenerate_polygon(polygon: Polygon) -> None:
     """Reject a degenerate polygon (a point or an axis-aligned line) before I/O.
 
-    A polygon whose bounding box has zero width or height cannot bound an area to
-    reduce: rio-tiler's ``feature`` cannot sample it (it raises "Cannot invert
-    geotransform"). Degeneracy is a pure property of the geometry, so it is
-    checked in the route before the dataset is opened, mirroring
-    :func:`_validate_bbox` for the ``/bbox`` path (a sub-pixel but nonzero polygon
-    is not rejected: it reads as a tiny window).
+    A polygon whose bounding box has zero width or height does not bound an area
+    to reduce, and rio-tiler's ``feature`` cannot sample it (it raises "Cannot
+    invert geotransform"). A sub-pixel but nonzero polygon is not rejected,
+    because it reads as a tiny window.
 
     Args:
         polygon: The parsed request polygon.
 
     Raises:
         BadRequestError: If the polygon's bounding box has zero width or height.
-            The host application's titiler exception handlers render this as a 400
-            response.
 
     Examples:
-        A polygon collapsed to a point (or an axis-aligned line) is rejected:
-
         >>> from titiler_covjson.geometry import Polygon
         >>> _reject_degenerate_polygon(
         ...     Polygon(rings=(((5.0, 5.0), (5.0, 5.0), (5.0, 5.0), (5.0, 5.0)),))
@@ -1067,8 +1030,7 @@ def _reject_subpixel_bbox(
 
     Raises:
         BadRequestError: If the box spans less than half a source pixel in an
-            axis. The host application's titiler exception handlers render this as
-            a 400 response.
+            axis.
     """
     source_bounds = (
         transform_bounds(read_crs, dataset.crs, *bounds)
@@ -1685,16 +1647,11 @@ def _resolve_unread_bands(
     allocates, which is the different question :func:`_selected_band_count`
     answers for the cell ceiling: an expression returns one band per block while
     reading one array per source band its blocks reference. The result matches
-    what
-    :func:`_resolve_read_bands` would produce from a successful read of the same
-    selection, except that the dtype is the source ``info.dtype`` rather than a
-    read's (a read can differ, e.g., unscale casting an integer band to float,
+    what :func:`_resolve_read_bands` would produce from a successful read of the
+    same selection, except that the dtype is the source ``info.dtype`` rather than
+    a read's (a read can differ, e.g., unscale casting an integer band to float,
     but an all-outside multipoint has no values for that to matter to: every
     entry is ``null``).
-
-    ``indexes`` select positionally (1-based) from the dataset's bands rather than
-    by reconstructing rio-tiler's ``b{ix}`` names, so this holds no second copy of
-    that naming rule.
 
     Args:
         info: The reader's dataset info.
@@ -1731,6 +1688,8 @@ def _resolve_unread_bands(
     bands = band_info_from_reader_info(info)
     indexes = band_kwargs.get("indexes")
 
+    # Select by 1-based position rather than by rebuilding rio-tiler's ``b{ix}``
+    # names, so this does not keep a second copy of that naming rule.
     return tuple(bands[i - 1] for i in indexes) if indexes else tuple(bands)
 
 
@@ -1792,16 +1751,15 @@ def _expression_band_names(expression: str) -> tuple[str, ...]:
         titiler.core.errors.BadRequestError: Duplicate expression: derived
         band names must be unique; got ('b1', 'b1').
     """
-    # Tokenize with rio-tiler's own block splitter so our per-band names stay in
-    # exact one-to-one correspondence with the bands the read returns for the
-    # same expression (it splits on ``;`` and drops empty sub-expressions).
+    # Split with rio-tiler's own block splitter, so the names match the bands the
+    # read returns for the same expression.
     names = tuple(block.strip() for block in get_expression_blocks(expression))
 
-    # It drops "" but keeps a whitespace-only block, which strips to a nameless
-    # band. Reject that as its own fault: left to the duplicate check below, two
-    # of them would be misreported as colliding names. Positions come from the
-    # caller's own ``;``-split, not from the filtered blocks, whose indexes the
-    # dropped empties shift away from what was written.
+    # The splitter drops "" but keeps a whitespace-only block, which strips to a
+    # nameless band. Reject that as its own fault, because the duplicate-name
+    # check would misreport two of them as colliding names. Positions come from
+    # the caller's own ``;``-split, not from the filtered blocks, whose indexes
+    # the dropped empties shift away from what was written.
     if blanks := [
         str(i)
         for i, block in enumerate(expression.split(";"))
