@@ -165,9 +165,11 @@ inline in one JSON array, so output size is a first-class concern.
   array on every read that has no `nodata` value. The default ceiling carries
   enough headroom for an ordinary multi-band source, and a deployer serving many
   bands at full extent may want to raise the ceiling.
-- The ceiling counts cells, not bytes. What a cell costs still depends on the
-  band dtype and on `unscale` (which promotes an integer band to floating
-  point), roughly 2 to 8 bytes.
+- The ceiling counts cells, not bytes. A cell costs roughly 2 to 9 bytes (its
+  value plus a one-byte mask), depending on the dtype the read returns. That is
+  the band dtype unless `unscale` promotes an integer band to floating point, or
+  an expression's arithmetic promotes it (`b1*1.5` returns `float64` from a
+  `uint8` source).
 
 Reduced-resolution Grid output is thus first-class: a caller downsamples simply
 by constraining `max_size` (or `width`/`height`).
