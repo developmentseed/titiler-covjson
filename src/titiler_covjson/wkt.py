@@ -104,12 +104,10 @@ _MULTIPOINT_WKT = _geometry_wkt("MULTIPOINT", r".*")
 # keeps the work linear, which matters because `coords` arrives straight off a
 # public query string.
 #
-# An empty parenthesized point `()` matches on purpose, so it reaches
-# _parse_xy_pair and is reported as the empty vertex it is. A bare point is never
-# empty, so a stray comma fails as structure instead. `MULTIPOINT()` holds no
-# points at all and reaches MultiPoint's own "at least one position" rule, because
-# parse_multipoint_wkt does not split an empty body. One pattern requires `(` and
-# the other forbids it, so no point matches both.
+# The parenthesized pattern matches an empty point `()`, and the bare pattern
+# matches `EMPTY`, so parse_multipoint_wkt can refuse either as an empty point
+# at its position. A bare point is never empty, so the blank item that a stray
+# comma leaves matches neither pattern and is refused as a malformed list.
 _MULTIPOINT_PARENTHESIZED = re.compile(r"\((?P<xy>[^(),]*)\)")
 _MULTIPOINT_BARE = re.compile(r"[^(),]+")
 
@@ -389,49 +387,57 @@ def parse_multipoint_wkt(coords: str) -> MultiPoint | InvalidCoords:
     body = match["body"].strip()
     points = [point.strip() for point in body.split(",")] if body else []
 
-    # Sort the points by form, taking a parenthesized point's coordinates from
-    # the match that recognized it.
-    parenthesized = [
-        point_match["xy"]
-        for point in points
-        if (point_match := _MULTIPOINT_PARENTHESIZED.fullmatch(point))
-    ]
-    bare = [*filter(_MULTIPOINT_BARE.fullmatch, points)]
+    # Check each point's form, parenthesized or bare, collecting the coordinates
+    # in request order so a refusal of one point can report its position. An
+    # empty point, `()` or `EMPTY`, is refused before the forms are compared, so
+    # `MULTIPOINT((0 0), EMPTY)` reports the empty point, not a mix of forms.
+    coordinates: list[str] = []
+    forms: set[bool] = set()
 
-    # This checks each point's form, not what it holds. A point is one
-    # parenthesized group or one bare run of text, never an empty item, so a
-    # stray paren leaves a point in neither list, and so does a stray comma, which
-    # leaves an empty item beside a real one. A comma missing between
-    # parenthesized points does too, fusing them into one unmatchable item. What a
-    # point holds, e.g., `()` or `(1 2 3)`, is _parse_xy_pair's to judge, and so
-    # is the `x y x y` that a comma missing between bare points leaves.
-    if len(parenthesized) + len(bare) != len(points):
-        return InvalidCoords(
-            f"Invalid multipoint {coords!r}: malformed point list (check the "
-            "parentheses and the commas); expected comma-separated points, "
-            "e.g., MULTIPOINT((0 0), (1 1))."
-        )
+    for index, point in enumerate(points):
+        parenthesized = _MULTIPOINT_PARENTHESIZED.fullmatch(point)
+
+        if parenthesized:
+            pair = parenthesized["xy"].strip()
+        elif _MULTIPOINT_BARE.fullmatch(point):
+            pair = point
+        else:
+            return InvalidCoords(
+                f"Invalid multipoint {coords!r}: malformed point list at position "
+                f"{index} (check the parentheses and the commas); expected "
+                "comma-separated points, e.g., MULTIPOINT((0 0), (1 1))."
+            )
+
+        if not pair or pair.upper() == "EMPTY":
+            return InvalidCoords(
+                f"Invalid multipoint {coords!r}: position {index} must not be empty."
+            )
+
+        forms.add(parenthesized is not None)
+        coordinates.append(pair)
 
     # As a list, the points must agree on one form. Either is valid on its own,
     # but no WKT grammar permits mixing them and GEOS refuses it.
-    if parenthesized and bare:
+    if len(forms) > 1:
         return InvalidCoords(
             f"Invalid multipoint {coords!r}: a multipoint must not mix "
             "parenthesized and bare points; use one form throughout, "
             "e.g., MULTIPOINT((0 0), (1 1)) or MULTIPOINT(0 0, 1 1)."
         )
 
-    # `parenthesized or bare` is every point, in request order, only because the
-    # mixed-form check has proved one of the two lists empty. Without that check
-    # it would silently drop the points of the other form.
-    #
-    # _parse_xy_pair rejects an empty, non-2-D, or non-numeric point and MultiPoint
-    # rejects an empty, non-finite, or duplicate set, so one handler covers every
-    # ValueError. MultiPoint owns the set invariants as the single source of
-    # truth, and its message carries through verbatim (mirroring parse_point_wkt
-    # and Position).
+    positions: list[tuple[float, float]] = []
+
+    for index, pair in enumerate(coordinates):
+        try:
+            positions.append(_parse_xy_pair(pair))
+        except ValueError as exc:
+            return InvalidCoords(
+                f"Invalid multipoint {coords!r}: at position {index}, {exc}"
+            )
+
+    # MultiPoint owns the set invariants, so its errors keep their own wording.
     try:
-        return MultiPoint(positions=tuple(map(_parse_xy_pair, parenthesized or bare)))
+        return MultiPoint(positions=tuple(positions))
     except ValueError as exc:
         return InvalidCoords(f"Invalid multipoint {coords!r}: {exc}")
 
@@ -533,21 +539,21 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
             ...
         ValueError: vertical or measured coordinates are not supported: ...
 
-        No coordinate has five or more numbers, so those are vertices run
+        No coordinate has five or more numbers, so those are pairs run
         together, whatever separator between them was lost:
 
         >>> _parse_xy_pair("0 0 1 1 2")
         Traceback (most recent call last):
             ...
-        ValueError: each vertex must be an 'x y' pair (this looks like vertices ...
+        ValueError: expected an 'x y' pair (this looks like pairs run together); ...
 
-        An empty pair can come from a stray comma or from an empty point, which
-        this function cannot tell apart, so its message carries no hint:
+        An empty pair gets no hint, because what it means (e.g., a stray comma
+        in a ring) depends on the caller's list:
 
         >>> _parse_xy_pair("")
         Traceback (most recent call last):
             ...
-        ValueError: each vertex must be an 'x y' pair; got ''.
+        ValueError: expected an 'x y' pair; got ''.
     """
     tokens = pair.split()
 
@@ -561,7 +567,7 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
     # Checked before counting, and checked rather than caught, both as in
     # parse_point_wkt.
     if not all(map(_COORDINATE_TOKEN.fullmatch, tokens)):
-        msg = f"each vertex coordinate must be a number; got {pair.strip()!r}."
+        msg = f"coordinates must be numbers; got {pair.strip()!r}."
         raise ValueError(msg)
 
     # Three or four numbers are one coordinate with a vertical or measured value,
@@ -569,22 +575,22 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
     # between them lost.
     if len(tokens) in _VERTICAL_OR_MEASURED_TOKEN_COUNTS:
         msg = (
-            "vertical or measured coordinates are not supported: each vertex "
-            f"must be a 2-D 'x y' pair; got {pair.strip()!r}."
+            "vertical or measured coordinates are not supported: expected a 2-D "
+            f"'x y' pair; got {pair.strip()!r}."
         )
         raise ValueError(msg)
 
     # With three and four refused as vertical, more than two numbers here means
-    # five or more, and no coordinate has that many, so those are vertices run
+    # five or more, and no coordinate has that many, so those are pairs run
     # together. The hint gives that diagnosis rather than a repair, because the
     # lost separator depends on the caller's list: a comma in a ring or a bare
     # multipoint, but `), (` between parenthesized points. Fewer than two
     # numbers is a missing coordinate, or an empty vertex, which in a ring comes
-    # from a stray comma and in a multipoint from an empty `()`. This function
-    # cannot tell those apart, so it gives no hint.
+    # from a stray comma. What an empty pair means depends on the caller's
+    # list, so this function gives no hint.
     if len(tokens) != 2:
-        hint = " (this looks like vertices run together)" if len(tokens) > 2 else ""
-        msg = f"each vertex must be an 'x y' pair{hint}; got {pair.strip()!r}."
+        hint = " (this looks like pairs run together)" if len(tokens) > 2 else ""
+        msg = f"expected an 'x y' pair{hint}; got {pair.strip()!r}."
         raise ValueError(msg)
 
     x, y = (float(token) for token in tokens)
