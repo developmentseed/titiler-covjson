@@ -115,12 +115,16 @@ four-fold for the single-band deployments that never needed it.
   a quieter one: a deployment serving unexpectedly coarse grids looks like a
   data problem, not a configuration one, so the knob's effect on resolution is
   documented where the knob is.
-- The ceiling counts cells, not bytes. A cell costs between two and eight bytes
-  depending on dtype and on whether `unscale` promotes an integer band to
-  floating point, so the default bounds a request at roughly 8 MB to 34 MB. A
-  bytes-based ceiling would track memory exactly; it is not adopted here because
-  the cell count is what can be resolved before the read, and it would revisit
-  this decision rather than extend it.
+- The memory `max_cells` allows a request varies with the dtype the read
+  returns, because it counts cells and a cell costs between two and nine bytes
+  (its value plus a one-byte mask). At the default, that is roughly 8MB for a
+  `uint8` read and 38MB for a `float64` one. A deployer sizing memory from
+  `max_cells` should therefore allow nine bytes a cell, even for a `uint8`
+  source, because an expression such as `b1*1.5` returns `float64`. This
+  imprecision is accepted because the check runs before the read, when the cell
+  count is known but an expression's dtype is not, and a byte ceiling that
+  assumed the worst case of nine bytes a cell would be this cell ceiling
+  multiplied by nine.
 - An expression that yields no blocks at all (`expression=;`) would make the
   product zero and pass any ceiling, so it is rejected as an empty selection
   before the count is taken. It was tempting to leave this to rio-tiler, which
