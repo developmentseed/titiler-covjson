@@ -104,9 +104,10 @@ _MULTIPOINT_WKT = _geometry_wkt("MULTIPOINT", r".*")
 # keeps the work linear, which matters because `coords` arrives straight off a
 # public query string.
 #
-# An empty parenthesized point matches so the caller can report its position.
-# A bare point is never empty: stray commas instead fail as malformed list
-# structure. The two forms are disjoint.
+# The parenthesized pattern matches an empty point `()`, and the bare pattern
+# matches `EMPTY`, so parse_multipoint_wkt can refuse either as an empty point
+# at its position. A bare point is never empty, so the blank item that a stray
+# comma leaves matches neither pattern and is refused as a malformed list.
 _MULTIPOINT_PARENTHESIZED = re.compile(r"\((?P<xy>[^(),]*)\)")
 _MULTIPOINT_BARE = re.compile(r"[^(),]+")
 
@@ -386,14 +387,16 @@ def parse_multipoint_wkt(coords: str) -> MultiPoint | InvalidCoords:
     body = match["body"].strip()
     points = [point.strip() for point in body.split(",")] if body else []
 
-    # Classify each item without losing its position in the request. The
-    # grammar is still either all parenthesized or all bare; EMPTY is a
-    # distinct content error, not another form of a coordinate pair.
+    # Check each point's form, parenthesized or bare, collecting the coordinates
+    # in request order so a refusal of one point can report its position. An
+    # empty point, `()` or `EMPTY`, is refused before the forms are compared, so
+    # `MULTIPOINT((0 0), EMPTY)` reports the empty point, not a mix of forms.
     coordinates: list[str] = []
     forms: set[bool] = set()
 
     for index, point in enumerate(points):
         parenthesized = _MULTIPOINT_PARENTHESIZED.fullmatch(point)
+
         if parenthesized:
             pair = parenthesized["xy"].strip()
         elif _MULTIPOINT_BARE.fullmatch(point):
@@ -413,6 +416,8 @@ def parse_multipoint_wkt(coords: str) -> MultiPoint | InvalidCoords:
         forms.add(parenthesized is not None)
         coordinates.append(pair)
 
+    # As a list, the points must agree on one form. Either is valid on its own,
+    # but no WKT grammar permits mixing them and GEOS refuses it.
     if len(forms) > 1:
         return InvalidCoords(
             f"Invalid multipoint {coords!r}: a multipoint must not mix "
@@ -534,7 +539,7 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
             ...
         ValueError: vertical or measured coordinates are not supported: ...
 
-        No coordinate has five or more numbers, so those are vertices run
+        No coordinate has five or more numbers, so those are pairs run
         together, whatever separator between them was lost:
 
         >>> _parse_xy_pair("0 0 1 1 2")
@@ -576,7 +581,7 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
         raise ValueError(msg)
 
     # With three and four refused as vertical, more than two numbers here means
-    # five or more, and no coordinate has that many, so those are vertices run
+    # five or more, and no coordinate has that many, so those are pairs run
     # together. The hint gives that diagnosis rather than a repair, because the
     # lost separator depends on the caller's list: a comma in a ring or a bare
     # multipoint, but `), (` between parenthesized points. Fewer than two
