@@ -424,7 +424,7 @@ def parse_multipoint_wkt(coords: str) -> MultiPoint | InvalidCoords:
 
     for index, pair in enumerate(coordinates):
         try:
-            positions.append(_parse_xy_pair(pair, noun="position"))
+            positions.append(_parse_xy_pair(pair))
         except ValueError as exc:
             return InvalidCoords(
                 f"Invalid multipoint {coords!r}: at position {index}, {exc}"
@@ -504,13 +504,12 @@ def _vertical_point_refusal(coords: str) -> InvalidCoords:
     )
 
 
-def _parse_xy_pair(pair: str, *, noun: str = "vertex") -> tuple[float, float]:
+def _parse_xy_pair(pair: str) -> tuple[float, float]:
     """Parse one WKT ``x y`` coordinate pair into an ``(x, y)`` vertex.
 
     Args:
         pair: One vertex's coordinate text, without the separator or the
             parentheses around it (e.g., ``"0 1"``).
-        noun: The coordinate label used in diagnostics, vertex or position.
 
     Returns:
         tuple[float, float]: The parsed vertex.
@@ -541,15 +540,15 @@ def _parse_xy_pair(pair: str, *, noun: str = "vertex") -> tuple[float, float]:
         >>> _parse_xy_pair("0 0 1 1 2")
         Traceback (most recent call last):
             ...
-        ValueError: each vertex must be an 'x y' pair (this looks like vertices ...
+        ValueError: expected an 'x y' pair (this looks like pairs run together); ...
 
-        An empty pair can come from a stray comma or from an empty point, which
-        this function cannot tell apart, so its message carries no hint:
+        An empty pair gets no hint, because what it means (e.g., a stray comma
+        in a ring) depends on the caller's list:
 
         >>> _parse_xy_pair("")
         Traceback (most recent call last):
             ...
-        ValueError: each vertex must be an 'x y' pair; got ''.
+        ValueError: expected an 'x y' pair; got ''.
     """
     tokens = pair.split()
 
@@ -563,7 +562,7 @@ def _parse_xy_pair(pair: str, *, noun: str = "vertex") -> tuple[float, float]:
     # Checked before counting, and checked rather than caught, both as in
     # parse_point_wkt.
     if not all(map(_COORDINATE_TOKEN.fullmatch, tokens)):
-        msg = f"each {noun} coordinate must be a number; got {pair.strip()!r}."
+        msg = f"coordinates must be numbers; got {pair.strip()!r}."
         raise ValueError(msg)
 
     # Three or four numbers are one coordinate with a vertical or measured value,
@@ -571,8 +570,8 @@ def _parse_xy_pair(pair: str, *, noun: str = "vertex") -> tuple[float, float]:
     # between them lost.
     if len(tokens) in _VERTICAL_OR_MEASURED_TOKEN_COUNTS:
         msg = (
-            f"vertical or measured coordinates are not supported: each {noun} "
-            f"must be a 2-D 'x y' pair; got {pair.strip()!r}."
+            "vertical or measured coordinates are not supported: expected a 2-D "
+            f"'x y' pair; got {pair.strip()!r}."
         )
         raise ValueError(msg)
 
@@ -582,12 +581,11 @@ def _parse_xy_pair(pair: str, *, noun: str = "vertex") -> tuple[float, float]:
     # lost separator depends on the caller's list: a comma in a ring or a bare
     # multipoint, but `), (` between parenthesized points. Fewer than two
     # numbers is a missing coordinate, or an empty vertex, which in a ring comes
-    # from a stray comma and in a multipoint from an empty `()`. This function
-    # cannot tell those apart, so it gives no hint.
+    # from a stray comma. What an empty pair means depends on the caller's
+    # list, so this function gives no hint.
     if len(tokens) != 2:
-        plural = "vertices" if noun == "vertex" else f"{noun}s"
-        hint = f" (this looks like {plural} run together)" if len(tokens) > 2 else ""
-        msg = f"each {noun} must be an 'x y' pair{hint}; got {pair.strip()!r}."
+        hint = " (this looks like pairs run together)" if len(tokens) > 2 else ""
+        msg = f"expected an 'x y' pair{hint}; got {pair.strip()!r}."
         raise ValueError(msg)
 
     x, y = (float(token) for token in tokens)
