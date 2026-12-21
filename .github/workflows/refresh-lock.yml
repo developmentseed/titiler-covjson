@@ -27,10 +27,19 @@ name: Refresh uv.lock
 
 on:
   schedule:
-    - cron: "0 6 1 * *" # 06:00 UTC on the first of each month
+    # 06:20 UTC on the first of each month. GitHub delays scheduled runs at the
+    # start of each hour, and under load drops some, so not minute 0.
+    - cron: "20 6 1 * *"
   workflow_dispatch:
 
 permissions: {}
+
+# One refresh at a time, so a run that overlaps another (e.g., a dispatch
+# during the monthly run) waits for it instead of racing it to push the
+# branch or to open or close the pull request.
+concurrency:
+  group: refresh-lock
+  cancel-in-progress: false
 
 jobs:
   # This job runs `uv lock --upgrade`, which picks the newest allowed version of
@@ -86,7 +95,6 @@ jobs:
         with:
           name: uv-lock
           path: ${{ runner.temp }}/uv-lock
-      
       # Each run rebuilds the lock from main and force-pushes it to the same
       # branch, so an open refresh pull request is updated in place instead of
       # being joined by a second one. When main's uv.lock already matches a
