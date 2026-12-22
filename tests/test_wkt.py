@@ -520,3 +520,19 @@ def test_parse_position_coords_delegates_malformed_messages() -> None:
     assert isinstance(bad_point, InvalidCoords)
     assert "not supported" in bad_point.message
     assert isinstance(bad_multi, InvalidCoords)
+
+
+@pytest.mark.parametrize(
+    ("parse", "coords"),
+    [
+        (parse_position_coords, "PO\u0131NT(1 2)"),
+        (parse_position_coords, "POINT\u00a0(1 2)"),
+        (parse_position_coords, "POINT(1\u00a02)"),
+        (parse_position_coords, "MULTIPOINT((1 2),\u00a0(3 4))"),
+        (parse_polygon_wkt, "POLYGON((0 0, 1\u00a00, 1 1, 0 0))"),
+        (parse_polygon_wkt, "POLYGON(\u00a0(0 0, 1 0, 1 1, 0 0))"),
+    ],
+)
+def test_rejects_non_ascii_wkt(parse: Callable[[str], object], coords: str) -> None:
+    """WKT keywords and whitespace must be ASCII, including inside lists."""
+    assert isinstance(parse(coords), InvalidCoords)

@@ -28,6 +28,7 @@ by memory. The caller turns it into whatever its own boundary requires.
 from __future__ import annotations
 
 import re
+import string
 from dataclasses import dataclass
 
 from titiler_covjson.geometry import MultiPoint, Polygon, Position
@@ -62,7 +63,7 @@ def _geometry_wkt(keyword: str, body: str) -> re.Pattern[str]:
     """
     return re.compile(
         rf"^\s*{keyword}\s*(?:(?P<tag>ZM|Z|M)\s*)?\((?P<body>{body})\)\s*$",
-        re.IGNORECASE | re.DOTALL,
+        re.ASCII | re.IGNORECASE | re.DOTALL,
     )
 
 
@@ -85,7 +86,7 @@ _POLYGON_WKT = _geometry_wkt("POLYGON", r".*")
 # harmless: the list is only ever read for whether it matched, never for groups.
 _RING_SRC = r"\(([^()]*)\)"
 _POLYGON_RING = re.compile(_RING_SRC)
-_POLYGON_RING_LIST = re.compile(rf"\s*{_RING_SRC}(?:\s*,\s*{_RING_SRC})*\s*")
+_POLYGON_RING_LIST = re.compile(rf"\s*{_RING_SRC}(?:\s*,\s*{_RING_SRC})*\s*", re.ASCII)
 
 # WKT for a multipoint: `MULTIPOINT`, an optional Z/M/ZM tag, then the point list
 # in parentheses. parse_multipoint_wkt inspects the tag and reads each point's
@@ -112,6 +113,9 @@ _MULTIPOINT_WKT = _geometry_wkt("MULTIPOINT", r".*")
 # the other forbids it, so no point matches both.
 _MULTIPOINT_PARENTHESIZED = re.compile(r"\((?P<xy>[^(),]*)\)")
 _MULTIPOINT_BARE = re.compile(r"[^(),]+")
+
+# str.split() would treat non-ASCII whitespace as a coordinate separator.
+_COORDINATE_FIELD = re.compile(r"\S+", re.ASCII)
 
 # A coordinate token, checked before `float` reads it: `float` also accepts PEP
 # 515 underscores (`1_000`) and any Unicode decimal digit (`١٢`), silently
@@ -202,7 +206,7 @@ def parse_point_wkt(coords: str) -> Position | InvalidCoords:
             f"Invalid position {coords!r}: expected WKT POINT(x y), e.g., POINT(0 0)."
         )
 
-    tokens = match["body"].split()
+    tokens = _COORDINATE_FIELD.findall(match["body"])
 
     # One refusal reached by two routes, so it has one wording; the guards stay
     # apart only because the tag reads before the coordinates and the count after.
@@ -320,7 +324,7 @@ def parse_polygon_wkt(coords: str) -> Polygon | InvalidCoords:
             # vertex instead of letting Polygon report a ring of zero vertices.
             rings.append(
                 tuple(map(_parse_xy_pair, ring_string.split(",")))
-                if ring_string.strip()
+                if ring_string.strip(string.whitespace)
                 else ()
             )
         except ValueError as exc:
@@ -386,8 +390,10 @@ def parse_multipoint_wkt(coords: str) -> MultiPoint | InvalidCoords:
 
     # An empty body is no points, not one empty point, because splitting it would yield
     # a blank item that reads as malformed and hides MultiPoint's emptiness rule.
-    body = match["body"].strip()
-    points = [point.strip() for point in body.split(",")] if body else []
+    body = match["body"].strip(string.whitespace)
+    points = (
+        [point.strip(string.whitespace) for point in body.split(",")] if body else []
+    )
 
     # Sort the points by form, taking a parenthesized point's coordinates from
     # the match that recognized it.
@@ -549,7 +555,7 @@ def _parse_xy_pair(pair: str) -> tuple[float, float]:
             ...
         ValueError: each vertex must be an 'x y' pair; got ''.
     """
-    tokens = pair.split()
+    tokens = _COORDINATE_FIELD.findall(pair)
 
     # Grammars validate a polygon's ring list and a multipoint's point list
     # (_POLYGON_RING_LIST and the two multipoint point patterns), but a vertex
