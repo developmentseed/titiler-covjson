@@ -1,20 +1,13 @@
 """CoverageJSON factory: a titiler.core BaseFactory subclass owning the routes.
 
-Serves a single dataset as CoverageJSON over three routes: a 2-D Grid coverage
-for a bounding box (``GET {prefix}/bbox/{minx},{miny},{maxx},{maxy}``), a Point
-or MultiPoint coverage for one or more positions
-(``GET {prefix}/position?coords=POINT(x y)`` or ``coords=MULTIPOINT((x y), ...)``),
-and a Polygon coverage reducing an area to one value per band
-(``GET {prefix}/area?coords=POLYGON((...))``), reusing titiler's
-dependency-injectors for the dataset path, band selection, dataset options, and
-(for the bounding box) output sizing. It reads with rio-tiler and funnels the
-result through the model layer to a CoverageJSON response.
+``CovJSONFactory`` reads a dataset with rio-tiler and funnels the result through
+the model layer to a CoverageJSON response.
 
 Mount it with ``app.include_router(CovJSONFactory().router)``. The host
 application must also install titiler's exception handlers
 (``add_exception_handlers(app, DEFAULT_STATUS_CODES)``) so that rio-tiler,
 rasterio, and ``BadRequestError`` failures render as JSON responses with the
-right status codes.
+right status codes (400 for ``BadRequestError``).
 """
 
 # NOTE: deliberately NO ``from __future__ import annotations``. The route is a
@@ -65,10 +58,8 @@ from titiler_covjson.geometry import MultiPoint, Polygon, Position
 from titiler_covjson.helpers import crs_to_ogc_uri
 from titiler_covjson.input import (
     BandInfo,
-    GridInput,
     MultiPointInput,
     PointInput,
-    PolygonInput,
     band_info_from_reader_info,
     imagedata_to_grid_input,
     imagedata_to_polygon_input,
@@ -159,16 +150,11 @@ class CovJSONFactory(BaseFactory):
 
         Two floors are enforced.
 
-        ``max_cells`` must be at least ``default_max_size ** 2``, because the
-        two settings would otherwise contradict each other. When a request names
-        no size, the factory supplies the cap on the output's longest side
-        itself, and on a large enough source a ``default_max_size`` cap yields a
-        ``default_max_size`` square: ``default_max_size ** 2`` cells. A
-        ``max_cells`` below that is a ceiling that the factory's own stated
-        default could never fit within, so ``default_max_size`` would be dead
-        configuration, silently lowered on every unsized request. Refusing to
-        build states that contradiction once, at startup, rather than leaving a
-        setting that never takes effect.
+        ``max_cells`` must be at least ``default_max_size ** 2``. A request
+        without a size is capped at ``default_max_size`` on its longest side, so
+        a square read larger than that comes out at ``default_max_size ** 2``
+        cells. A lower ``max_cells`` would silently coarsen that read below
+        ``default_max_size``.
 
         The floor is expressed for a single band because a dataset's band count
         arrives with a request rather than with the configuration. It does not
@@ -268,7 +254,8 @@ class CovJSONFactory(BaseFactory):
                 max_cells=self.max_cells,
             )
 
-            grid_input = _build_grid_input(image, info, band_kwargs, label_crs)
+            bands = _resolve_read_bands(image, info, band_kwargs)
+            grid_input = imagedata_to_grid_input(image, bands=bands, crs=label_crs)
 
             return _covjson_response(to_coverage(grid_input), label_crs)
 
@@ -351,8 +338,9 @@ class CovJSONFactory(BaseFactory):
                         band_kwargs=band_kwargs,
                         dataset_kwargs=dataset_kwargs,
                     )
-                    coverage_input = _build_point_input(
-                        point, info, band_kwargs, parsed, label_crs
+                    bands = _resolve_read_bands(point, info, band_kwargs)
+                    coverage_input = pointdata_to_point_input(
+                        point, position=parsed, bands=bands, crs=label_crs
                     )
                 case _:  # pragma: no cover
                     assert_never(parsed)
@@ -418,8 +406,9 @@ class CovJSONFactory(BaseFactory):
                 max_cells=self.max_cells,
             )
 
-            polygon_input = _build_polygon_input(
-                image, info, band_kwargs, polygon, stat, label_crs
+            bands = _resolve_read_bands(image, info, band_kwargs)
+            polygon_input = imagedata_to_polygon_input(
+                image, geometry=polygon, stat=stat, bands=bands, crs=label_crs
             )
 
             return _covjson_response(to_coverage(polygon_input), label_crs)
@@ -477,12 +466,13 @@ def _read_bounded_image(
 
     Opens ``src_path``, reads the region (reprojecting to ``read_crs``), and
     returns the image alongside the reader's dataset ``info``. An invalid band
-    selection (a malformed expression, or a band the dataset does not have), or an
-    oversized output grid, is rejected with ``BadRequestError`` via the guards
-    this calls: the cell-count ceiling is checked before the read when the output
-    dimensions are known and again after as a backstop for the ``max_size``-bounded
-    paths. It bounds ``width * height * bands``, not the grid alone, where ``bands``
-    counts every full-size array the read allocates, as
+    selection (a malformed expression, or a band the dataset does not have), a box
+    too thin to sample when the request supplies neither ``width`` nor ``height``,
+    or an oversized output grid, is rejected with ``BadRequestError`` via the
+    guards this calls: the cell-count ceiling is checked before the read when the
+    output dimensions are known and again after as a backstop for the
+    ``max_size``-bounded paths. It bounds ``width * height * bands``, not the grid
+    alone, where ``bands`` counts every full-size array the read allocates, as
     :func:`_selected_band_count` computes it.
 
     When no sizing is requested, the longest output dimension is capped here so
@@ -549,11 +539,17 @@ def _read_bounded_image(
             "max_size": _fitted_max_size(default_max_size, max_cells, bands)
         }
 
+        # Only a read sized by max_size needs the thin-box rule, and rio-tiler
+        # drops max_size once width or height is set, so only a read with neither
+        # is checked.
+        if image_params.width is None and image_params.height is None:
+            _reject_subpixel_bbox(src_dst.dataset, bounds, read_crs)
+
         # Resolve the exact output dimensions rio-tiler will produce (from the
         # width/height/max_size sizing and the read window) and reject an
         # oversized grid before the arrays are allocated. Opening the dataset only
         # reads metadata, not pixels.
-        grid_width, grid_height = _resolve_grid_dimensions(
+        grid_width, grid_height = _output_grid_dimensions(
             src_dst.dataset,
             bounds,
             read_crs=read_crs,
@@ -593,16 +589,6 @@ def _read_point(
 ) -> tuple[PointData, Info]:
     """Sample ``position`` from ``src_path``, returning the point and dataset info.
 
-    Opens ``src_path``, samples the single position (interpreting it in
-    ``read_crs``), and returns the point alongside the reader's dataset ``info``.
-    No sizing apparatus applies to a point sample, so unlike the bounding-box
-    read this drops ``max_size`` / cell-count handling entirely. An invalid band
-    selection (a malformed expression, or a band the dataset does not have) is
-    rejected with ``BadRequestError`` by the guard this calls. A position outside
-    the dataset bounds is caught and re-raised as
-    ``BadRequestError`` (rio-tiler's ``PointOutsideBounds`` is not in titiler's
-    default status map, so it would otherwise surface as an opaque 500).
-
     Args:
         reader: The rio-tiler reader type used to open ``src_path``.
         src_path: The dataset path or URL.
@@ -617,9 +603,9 @@ def _read_point(
         tuple[PointData, Info]: The sampled point and the reader's dataset info.
 
     Raises:
-        BadRequestError: If the band selection is invalid, or the position
-            falls outside the dataset bounds. The host application's titiler
-            exception handlers render this as a 400 response.
+        BadRequestError: If the band selection is invalid (a malformed
+            expression, or a band the dataset does not have), or the position
+            falls outside the dataset bounds.
     """
     with reader(src_path) as src_dst:
         info = src_dst.info()
@@ -633,6 +619,8 @@ def _read_point(
                 **band_kwargs,
                 **dataset_kwargs,
             )
+        # titiler's default status map does not include PointOutsideBounds, so
+        # left alone it would render as a 500.
         except PointOutsideBounds as exc:
             msg = (
                 f"Position is outside the dataset bounds: ({position.x}, {position.y})."
@@ -653,20 +641,11 @@ def _read_multipoint(
 ) -> tuple[list[PointData | None], Info]:
     """Sample each position of ``geometry`` from ``src_path``, once per position.
 
-    Opens ``src_path`` once and samples every position (interpreting each in
-    ``read_crs``), returning one entry per position alongside the reader's dataset
-    ``info``. A position outside the dataset bounds is reported as ``None`` rather
-    than raised, so an out-of-bounds position becomes a ``null`` value in the
-    coverage and the request still succeeds even when every position is outside.
-    An invalid band selection (a malformed expression, or a band the dataset
-    does not have) is rejected with ``BadRequestError`` by the guard this calls,
-    before any position is read, so a bad selection does not read N times before
-    failing. The host application's titiler exception handlers render that as a
-    400 response.
-
-    Only ``PointOutsideBounds`` is turned into ``None``: a genuine reader error
-    (e.g. a read that a ``WarpedVRT`` refuses) still propagates, since silencing
-    every failure would hide real faults.
+    A position outside the dataset bounds yields ``None`` rather than an error,
+    so it becomes a ``null`` value in the coverage, and the request succeeds even
+    when every position is outside. Any other reader error propagates. An invalid
+    band selection (a malformed expression, or a band the dataset does not have)
+    raises ``BadRequestError`` before any position is read.
 
     Args:
         reader: The rio-tiler reader type used to open ``src_path``.
@@ -699,8 +678,6 @@ def _read_multipoint(
                         **dataset_kwargs,
                     )
                 )
-            # Only an out-of-bounds position becomes a null value; any other reader
-            # error still propagates.
             except PointOutsideBounds:
                 samples.append(None)
 
@@ -776,7 +753,7 @@ def _read_polygon_image(
         vrt_options = read_options.get("vrt_options")
 
         # Bound the read on the destination grid feature() will allocate (the same
-        # dimensions _resolve_grid_dimensions vets for /bbox), not a source-grid
+        # dimensions _read_bounded_image vets for /bbox), not a source-grid
         # measure. `polygon.bounds` is non-degenerate: the route rejects a
         # zero-extent polygon before the dataset is opened, so the dimension
         # computation's aspect-ratio division is safe.
@@ -854,24 +831,18 @@ def _validate_bbox(minx: float, miny: float, maxx: float, maxy: float) -> None:
 def _reject_degenerate_polygon(polygon: Polygon) -> None:
     """Reject a degenerate polygon (a point or an axis-aligned line) before I/O.
 
-    A polygon whose bounding box has zero width or height cannot bound an area to
-    reduce: rio-tiler's ``feature`` cannot sample it (it raises "Cannot invert
-    geotransform"). Degeneracy is a pure property of the geometry, so it is
-    checked in the route before the dataset is opened, mirroring
-    :func:`_validate_bbox` for the ``/bbox`` path (a sub-pixel but nonzero polygon
-    is not rejected: it reads as a tiny window).
+    A polygon whose bounding box has zero width or height does not bound an area
+    to reduce, and rio-tiler's ``feature`` cannot sample it (it raises "Cannot
+    invert geotransform"). A sub-pixel but nonzero polygon is not rejected,
+    because it reads as a tiny window.
 
     Args:
         polygon: The parsed request polygon.
 
     Raises:
         BadRequestError: If the polygon's bounding box has zero width or height.
-            The host application's titiler exception handlers render this as a 400
-            response.
 
     Examples:
-        A polygon collapsed to a point (or an axis-aligned line) is rejected:
-
         >>> from titiler_covjson.geometry import Polygon
         >>> _reject_degenerate_polygon(
         ...     Polygon(rings=(((5.0, 5.0), (5.0, 5.0), (5.0, 5.0), (5.0, 5.0)),))
@@ -961,11 +932,12 @@ def _output_grid_dimensions(
     grid. Reprojection stretches it (by orders of magnitude for Web Mercator
     near the poles), and the VRT rounds each axis of its window to whole pixels,
     at least one, before a lone ``width`` or ``height`` takes the aspect ratio
-    from it, so even a sub-pixel sliver scales as a whole pixel. Unlike
-    :func:`_resolve_grid_dimensions`, this only computes dimensions; it does not
-    reject a too-thin box (the ``/area`` read is permissive: a sub-pixel polygon
-    reads a tiny window). The caller must pass a non-degenerate box (non-zero
-    width and height), so the aspect-ratio division is safe.
+    from it, so even a sub-pixel sliver scales as a whole pixel. This only
+    computes dimensions and does not reject a too-thin box (the ``/bbox`` read
+    calls :func:`_reject_subpixel_bbox` for that, and the ``/area`` read is
+    permissive: a sub-pixel polygon reads a tiny window). The caller must pass a
+    non-degenerate box (non-zero width and height), so the aspect-ratio division
+    is safe.
 
     Args:
         dataset: The open rasterio dataset, for the read-window geometry.
@@ -999,7 +971,7 @@ def _output_grid_dimensions(
         from the read window, so it needs an open dataset and is not shown here.
     """
     # The derivation mirrors rio_tiler.reader.part; the lock-in test
-    # test_resolve_grid_dimensions_matches_rio_tiler guards against drift that
+    # test_output_grid_dimensions_matches_rio_tiler guards against drift that
     # would silently defeat the pre-read cell-count ceiling.
     if width is not None and height is not None:
         return width, height
@@ -1032,67 +1004,18 @@ def _output_grid_dimensions(
     return max(1, grid_width), max(1, grid_height)
 
 
-def _resolve_grid_dimensions(
-    dataset: DatasetReader | WarpedVRT,
-    bounds: tuple[float, float, float, float],
-    *,
-    read_crs: rasterio.CRS,
-    vrt_options: dict[str, Any] | None,
-    width: int | None,
-    height: int | None,
-    max_size: int | None,
-) -> tuple[int, int]:
-    """Resolve the ``part`` output dimensions, rejecting a too-thin bounding box.
-
-    The bounding-box (``/bbox``) contract: :func:`_output_grid_dimensions`, but
-    when the size is left entirely to the read window (neither ``width`` nor
-    ``height`` given) a box spanning less than half a source pixel in an axis is
-    rejected, since it has no data to sample and would read as a single value
-    stretched across the extent.
-
-    Args:
-        dataset: The open rasterio dataset, for the read-window geometry.
-        bounds: The output bounds ``(minx, miny, maxx, maxy)`` in ``read_crs``.
-        read_crs: The CRS the bounds are expressed in and that the read reprojects
-            to.
-        vrt_options: The ``vrt_options`` the read passes to rio-tiler, or
-            ``None`` when it has none.
-        width: The requested output width, or ``None``.
-        height: The requested output height, or ``None``.
-        max_size: The longest-output-dimension cap, or ``None`` to read native.
-
-    Returns:
-        tuple[int, int]: The resolved ``(width, height)``.
-
-    Examples:
-        >>> _resolve_grid_dimensions(
-        ...     None, (0, 0, 1, 1), read_crs=None, vrt_options=None,
-        ...     width=256, height=128, max_size=None,
-        ... )
-        (256, 128)
-    """
-    # A too-thin box is rejected with a BadRequestError by the guard this calls
-    # (rendered as a 400 by the host application's titiler exception handlers).
-    if width is None and height is None:
-        _reject_subpixel_bbox(dataset, bounds, read_crs)
-
-    return _output_grid_dimensions(
-        dataset,
-        bounds,
-        read_crs=read_crs,
-        vrt_options=vrt_options,
-        width=width,
-        height=height,
-        max_size=max_size,
-    )
-
-
 def _reject_subpixel_bbox(
     dataset: DatasetReader | WarpedVRT,
     bounds: tuple[float, float, float, float],
     read_crs: rasterio.CRS,
 ) -> None:
     """Reject a bounding box spanning less than half a source pixel in an axis.
+
+    In that axis, such a box rounds to zero source pixels. A direct read sized by
+    ``max_size`` then fails inside rio-tiler, whose scaling divides by that zero
+    (a ``ZeroDivisionError``). A read through a ``WarpedVRT``, as a reprojecting
+    read is, rounds the axis up to one pixel instead and returns a degenerate
+    strip one pixel thick. Rejecting the box gives both reads the same answer.
 
     Measures the box on the source pixel grid (reprojecting the bounds to the
     source CRS first when the read reprojects), which is uniform at every
@@ -1107,8 +1030,7 @@ def _reject_subpixel_bbox(
 
     Raises:
         BadRequestError: If the box spans less than half a source pixel in an
-            axis. The host application's titiler exception handlers render this as
-            a 400 response.
+            axis.
     """
     source_bounds = (
         transform_bounds(read_crs, dataset.crs, *bounds)
@@ -1152,7 +1074,7 @@ def _scale_to_max_size(
         (40, 40)
     """
     # Replicates rio_tiler.reader.part's _get_width_height; the same lock-in test
-    # that guards _resolve_grid_dimensions catches drift here.
+    # that guards _output_grid_dimensions catches drift here.
     if max(window_width, window_height) < max_size:
         return window_width, window_height
 
@@ -1633,59 +1555,6 @@ def _validate_band_indexes(indexes: tuple[int, ...] | None, info: Info) -> None:
         raise BadRequestError(msg)
 
 
-def _build_grid_input(
-    image: ImageData,
-    info: Info,
-    band_kwargs: dict[str, Any],
-    crs: rasterio.CRS,
-) -> GridInput:
-    """Build a GridInput from a read image, resolving per-band metadata.
-
-    Args:
-        image: The read image.
-        info: The reader's dataset info (for source band metadata).
-        band_kwargs: The band selection ``to_kwargs`` resolved from the
-            request's band parameters: ``indexes``, ``expression``, or empty
-            when the request supplies no band selector.
-        crs: The CRS to label the coverage with.
-
-    Returns:
-        GridInput: The intermediate representation for the modeler.
-    """
-    bands = _resolve_read_bands(image, info, band_kwargs)
-
-    return imagedata_to_grid_input(image, bands=bands, crs=crs)
-
-
-def _build_point_input(
-    point: PointData,
-    info: Info,
-    band_kwargs: dict[str, Any],
-    position: Position,
-    crs: rasterio.CRS,
-) -> PointInput:
-    """Build a PointInput from a read point, resolving per-band metadata.
-
-    The mirror of :func:`_build_grid_input` for the point path: the same band
-    resolution, then the point converter carrying the sampled ``position``.
-
-    Args:
-        point: The read point sample.
-        info: The reader's dataset info (for source band metadata).
-        band_kwargs: The band selection ``to_kwargs`` resolved from the
-            request's band parameters: ``indexes``, ``expression``, or empty
-            when the request supplies no band selector.
-        position: The sampled position, in ``crs``.
-        crs: The CRS to label the coverage with.
-
-    Returns:
-        PointInput: The intermediate representation for the modeler.
-    """
-    bands = _resolve_read_bands(point, info, band_kwargs)
-
-    return pointdata_to_point_input(point, position=position, bands=bands, crs=crs)
-
-
 def _build_multipoint_input(
     samples: list[PointData | None],
     info: Info,
@@ -1695,11 +1564,10 @@ def _build_multipoint_input(
 ) -> MultiPointInput:
     """Build a MultiPointInput from per-position samples, resolving band metadata.
 
-    The multipoint analogue of :func:`_build_point_input`. Band metadata is
-    resolved from any successful read when there is one (its names and dtype), and
-    from the dataset ``info`` alone when every position fell outside the dataset
-    (there is then no read to resolve from). The converter aligns each sample to a
-    position and stamps the band dtype from the stacked array.
+    Band metadata is resolved from any successful read when there is one (its names
+    and dtype), and from the dataset ``info`` alone when every position fell outside
+    the dataset (there is then no read to resolve from). The converter aligns each
+    sample to a position and stamps the band dtype from the stacked array.
 
     Args:
         samples: One entry per position (``None`` for an out-of-bounds position).
@@ -1722,41 +1590,6 @@ def _build_multipoint_input(
 
     return pointdata_to_multipoint_input(
         samples, geometry=geometry, bands=bands, crs=crs
-    )
-
-
-def _build_polygon_input(
-    image: ImageData,
-    info: Info,
-    band_kwargs: dict[str, Any],
-    polygon: Polygon,
-    stat: Stat,
-    crs: rasterio.CRS,
-) -> PolygonInput:
-    """Build a PolygonInput from a clipped image, resolving per-band metadata.
-
-    The area path's analogue of :func:`_build_grid_input`: the same band
-    resolution (for names and units), then the polygon converter, which reduces
-    the clipped image to one scalar per band by ``stat`` and takes each band's
-    range dtype from that reduced value.
-
-    Args:
-        image: The polygon-clipped image.
-        info: The reader's dataset info (for source band metadata).
-        band_kwargs: The band selection ``to_kwargs`` resolved from the
-            request's band parameters: ``indexes``, ``expression``, or empty
-            when the request supplies no band selector.
-        polygon: The polygon the reduced values summarize, in ``crs``.
-        stat: The statistic to reduce each band by.
-        crs: The CRS to label the coverage with.
-
-    Returns:
-        PolygonInput: The intermediate representation for the modeler.
-    """
-    bands = _resolve_read_bands(image, info, band_kwargs)
-
-    return imagedata_to_polygon_input(
-        image, geometry=polygon, stat=stat, bands=bands, crs=crs
     )
 
 
@@ -1814,16 +1647,11 @@ def _resolve_unread_bands(
     allocates, which is the different question :func:`_selected_band_count`
     answers for the cell ceiling: an expression returns one band per block while
     reading one array per source band its blocks reference. The result matches
-    what
-    :func:`_resolve_read_bands` would produce from a successful read of the same
-    selection, except that the dtype is the source ``info.dtype`` rather than a
-    read's (a read can differ, e.g., unscale casting an integer band to float,
+    what :func:`_resolve_read_bands` would produce from a successful read of the
+    same selection, except that the dtype is the source ``info.dtype`` rather than
+    a read's (a read can differ, e.g., unscale casting an integer band to float,
     but an all-outside multipoint has no values for that to matter to: every
     entry is ``null``).
-
-    ``indexes`` select positionally (1-based) from the dataset's bands rather than
-    by reconstructing rio-tiler's ``b{ix}`` names, so this holds no second copy of
-    that naming rule.
 
     Args:
         info: The reader's dataset info.
@@ -1860,6 +1688,8 @@ def _resolve_unread_bands(
     bands = band_info_from_reader_info(info)
     indexes = band_kwargs.get("indexes")
 
+    # Select by 1-based position rather than by rebuilding rio-tiler's ``b{ix}``
+    # names, so this does not keep a second copy of that naming rule.
     return tuple(bands[i - 1] for i in indexes) if indexes else tuple(bands)
 
 
@@ -1921,16 +1751,15 @@ def _expression_band_names(expression: str) -> tuple[str, ...]:
         titiler.core.errors.BadRequestError: Duplicate expression: derived
         band names must be unique; got ('b1', 'b1').
     """
-    # Tokenize with rio-tiler's own block splitter so our per-band names stay in
-    # exact one-to-one correspondence with the bands the read returns for the
-    # same expression (it splits on ``;`` and drops empty sub-expressions).
+    # Split with rio-tiler's own block splitter, so the names match the bands the
+    # read returns for the same expression.
     names = tuple(block.strip() for block in get_expression_blocks(expression))
 
-    # It drops "" but keeps a whitespace-only block, which strips to a nameless
-    # band. Reject that as its own fault: left to the duplicate check below, two
-    # of them would be misreported as colliding names. Positions come from the
-    # caller's own ``;``-split, not from the filtered blocks, whose indexes the
-    # dropped empties shift away from what was written.
+    # The splitter drops "" but keeps a whitespace-only block, which strips to a
+    # nameless band. Reject that as its own fault, because the duplicate-name
+    # check would misreport two of them as colliding names. Positions come from
+    # the caller's own ``;``-split, not from the filtered blocks, whose indexes
+    # the dropped empties shift away from what was written.
     if blanks := [
         str(i)
         for i, block in enumerate(expression.split(";"))

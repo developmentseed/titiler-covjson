@@ -20,7 +20,6 @@ from titiler_covjson.factory import (
     CovJSONFactory,
     _output_grid_dimensions,
     _reads_through_vrt,
-    _resolve_grid_dimensions,
     _resolve_read_bands,
     _resolve_unread_bands,
     _validate_band_selection,
@@ -579,14 +578,18 @@ def test_bbox_blank_expression_block_names_its_position(
     assert "Duplicate" not in both.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    "sizing", [{}, {"max_size": 8}], ids=["default-max_size", "explicit-max_size"]
+)
 def test_bbox_rejects_subpixel_thin_bbox(
-    client: TestClient, wide_cog_path: str
+    client: TestClient, wide_cog_path: str, sizing: dict[str, int]
 ) -> None:
     # A box thinner than half a source pixel in one axis rounds that read-window
     # axis to 0. With a max_size cap and no explicit width/height, rio-tiler's own
     # max_size scaling would divide by zero (a 500); the pre-read guard turns this
-    # unsamplable box into an actionable 400 instead.
-    response = client.get("/bbox/0,-5,0.005,5", params={"url": wide_cog_path})
+    # unsamplable box into an actionable 400 instead, whether the cap is the
+    # factory's default or the caller's own.
+    response = client.get("/bbox/0,-5,0.005,5", params={"url": wide_cog_path, **sizing})
     assert response.status_code == 400, response.text
     assert "too thin to sample" in response.json()["detail"]
 
@@ -642,7 +645,7 @@ def test_bbox_serves_narrow_reprojected_bbox_on_global_dataset(
 _FULL_BOUNDS = (-10.0, -5.0, 10.0, 5.0)  # 16x16 source -> square read window
 _TALL_BOUNDS = (-10.0, -5.0, 0.0, 5.0)  # narrow in x, full in y -> taller window
 # The reproject rows read in EPSG:3857 meters, so a degree-valued box there is
-# sub-pixel (and now rejected); use a real multi-pixel box inside the source's
+# sub-pixel (which /bbox rejects). Use a real multi-pixel box inside the source's
 # 3857 footprint (~+/-1.11e6 m x, +/-5.57e5 m y) to test sizing parity.
 _BOUNDS_3857 = (-1_000_000.0, -500_000.0, 1_000_000.0, 500_000.0)
 # 1.4 by 0.01 pixels of cog_path. A WarpedVRT rounds that window to whole pixels,
@@ -653,6 +656,10 @@ _THIN_BOUNDS = (0.0, 0.0, 1.75, 0.00625)
 # before taking the aspect ratio, so a lone width sizes it differently from a
 # direct read, which keeps the fractional ratio.
 _FRACTIONAL_BOUNDS = (0.0, 0.0, 13.0, 2.25)
+# 0.0016 by 0.0032 pixels of cog_path. /bbox rejects it when the request gives
+# neither width nor height, but /area reads it, so _output_grid_dimensions must
+# size it as the read does rather than raise.
+_SUBPIXEL_BOUNDS = (-0.001, -0.001, 0.001, 0.001)
 # The pixel counts and window shapes in these comments are cog_path's.
 # gcp_cog_path's VRT grid is 20x10, with square pixels of about 0.99 degrees, so
 # the same boxes read windows of other shapes there. Each case still compares
@@ -673,6 +680,8 @@ _FRACTIONAL_BOUNDS = (0.0, 0.0, 13.0, 2.25)
         (_TALL_BOUNDS, 4326, None, None, 10),
         (_THIN_BOUNDS, 4326, 64, None, None),
         (_FRACTIONAL_BOUNDS, 4326, 100, None, None),
+        (_SUBPIXEL_BOUNDS, 4326, None, None, None),
+        (_SUBPIXEL_BOUNDS, 4326, None, None, 8),
     ],
     ids=[
         "4326-w",
@@ -686,6 +695,8 @@ _FRACTIONAL_BOUNDS = (0.0, 0.0, 13.0, 2.25)
         "max_size-tall-window",
         "thin-w",
         "fractional-w",
+        "subpixel-native",
+        "subpixel-max_size",
     ],
 )
 @pytest.mark.parametrize(
@@ -696,7 +707,7 @@ _FRACTIONAL_BOUNDS = (0.0, 0.0, 13.0, 2.25)
         pytest.param(Reader, "gcp_cog_path", id="gcp"),
     ],
 )
-def test_resolve_grid_dimensions_matches_rio_tiler(
+def test_output_grid_dimensions_matches_rio_tiler(
     request: pytest.FixtureRequest,
     reader: type[Reader],
     cog_fixture: str,
@@ -709,9 +720,10 @@ def test_resolve_grid_dimensions_matches_rio_tiler(
     # Lock-in: the pre-read dimension resolution must equal what Reader.part
     # actually produces -- across reproject (3857) and non-reproject (4326)
     # reads, a lone width/height, a max_size cap (wider and taller windows), a
-    # clamp-to-native, and a native read. If it drifts, the cell-count ceiling
-    # would guard a different grid than the one allocated, silently reopening the
-    # DoS, so this fails loudly if rio-tiler ever changes its derivation.
+    # clamp-to-native, a native read, and a sub-pixel box. If it drifts, the
+    # cell-count ceiling would guard a different grid than the one allocated,
+    # silently reopening the DoS, so this fails loudly if rio-tiler ever changes
+    # its derivation.
     #
     # Each case also runs through two readers that read through a WarpedVRT even
     # when the read does not reproject, because rio-tiler sizes those reads on
@@ -720,7 +732,7 @@ def test_resolve_grid_dimensions_matches_rio_tiler(
     read_crs = rasterio.CRS.from_epsg(read_epsg)
 
     with reader(request.getfixturevalue(cog_fixture)) as src:
-        predicted = _resolve_grid_dimensions(
+        predicted = _output_grid_dimensions(
             src.dataset,
             bounds,
             read_crs=read_crs,
@@ -927,47 +939,6 @@ def test_unread_band_names_match_resolved_read_bands(
         read = _resolve_read_bands(image, info, band_kwargs)
 
     assert [band.name for band in unread] == [band.name for band in read]
-
-
-@pytest.mark.parametrize("max_size", [None, 8], ids=["native", "max_size"])
-def test_output_grid_dimensions_does_not_reject_subpixel(
-    cog_path: str, max_size: int | None
-) -> None:
-    # _output_grid_dimensions only computes the dimensions rio-tiler will read;
-    # unlike _resolve_grid_dimensions it does NOT reject a sub-pixel-thin box.
-    # The /area read is permissive: a tiny polygon reads a tiny window, which
-    # rio-tiler sizes at no less than one whole pixel per axis, so the ceiling
-    # helper must not raise on a thin box, and it must match the grid the read
-    # allocates. This compares against a real read itself, because
-    # test_resolve_grid_dimensions_matches_rio_tiler goes through
-    # _resolve_grid_dimensions, which rejects this box before measuring it.
-    crs4326 = rasterio.CRS.from_epsg(4326)
-    thin = (-0.001, -0.001, 0.001, 0.001)  # far thinner than one source pixel
-
-    with Reader(cog_path) as src:
-        with pytest.raises(BadRequestError, match="too thin"):
-            _resolve_grid_dimensions(
-                src.dataset,
-                thin,
-                read_crs=crs4326,
-                vrt_options=None,
-                width=None,
-                height=None,
-                max_size=max_size,
-            )
-
-        dims = _output_grid_dimensions(
-            src.dataset,
-            thin,
-            read_crs=crs4326,
-            vrt_options=None,
-            width=None,
-            height=None,
-            max_size=max_size,
-        )
-        image = src.part(thin, dst_crs=crs4326, bounds_crs=crs4326, max_size=max_size)
-
-    assert dims == (image.width, image.height)
 
 
 def test_bbox_rejects_oversized_output_grid(
