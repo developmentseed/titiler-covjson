@@ -369,14 +369,14 @@ wheels = [
 
 [[package]]
 name = "covjson-pydantic"
-version = "0.8.0"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4b/2b/130ad9c7b5318974c1aa5da0d73c3c948f695002793253b99ffc896f2dc6/covjson_pydantic-0.8.0.tar.gz", hash = "sha256:66fb12da6634b22ff3c401b3b1e3e42a1abe8dc7830283a0655ca3ec9fc9ade0", size = 22114, upload-time = "2026-06-16T14:36:30.655Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7c/8c/5fae4f6c6d4b420a849f4766968d1579b7fee9ad496589db7c911dc4724c/covjson_pydantic-0.9.0.tar.gz", hash = "sha256:12835c786a3d4f99819276fa8a7c049dcb65c0971109148a536e4349d7c4d02f", size = 12134, upload-time = "2026-12-17T11:13:13.118Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/db/91/318355d3a76ee3d52cddf1e4e3c63eb942e80fe917d853722cdeecb09832/covjson_pydantic-0.8.0-py3-none-any.whl", hash = "sha256:c38ce951d2991403a252a28919eb2912cb0c34bf76ddca2fb8d4d1aac31a27bc", size = 14152, upload-time = "2026-06-16T14:36:29.692Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/45/2eb424ca027c32ea27292bb74b5e8e6845eaef5f2a90e66ae9fbf4d9c0d0/covjson_pydantic-0.9.0-py3-none-any.whl", hash = "sha256:154202edacc3d4b2458e8b14e29dc5de98b4908cb7583af6808d8c57f06a5d55", size = 14160, upload-time = "2026-12-17T11:13:12.09Z" },
 ]
 
 [[package]]
